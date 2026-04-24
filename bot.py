@@ -1,38 +1,86 @@
 import os
 import logging
-from anthropic import Anthropic
+import httpx
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-# إعدادات السجلات
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-# قراءة المتغيرات من البيئة
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 ALLOWED_USERS = os.environ.get("ALLOWED_USERS", "")
 AGENT_ID = os.environ.get("AGENT_ID", "agent_011CaBznD5yVuiMNEXqRCftQ")
 
-# قائمة المسموح لهم
 ALLOWED_IDS = set()
 if ALLOWED_USERS:
     ALLOWED_IDS = {int(uid.strip()) for uid in ALLOWED_USERS.split(",") if uid.strip()}
 
-# عميل Anthropic
-client = Anthropic(api_key=ANTHROPIC_API_KEY)
-
-# حفظ sessions لكل مستخدم (session مستقلة لكل محادثة)
+# جلسات المستخدمين
 user_sessions = {}
+
+# API base
+API_BASE = "https://api.anthropic.com/v1"
+HEADERS = {
+    "x-api-key": ANTHROPIC_API_KEY,
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "agents-2025-06-01",
+    "content-type": "application/json",
+}
 
 
 def is_authorized(user_id: int) -> bool:
     if not ALLOWED_IDS:
         return True
     return user_id in ALLOWED_IDS
+
+
+async def create_session():
+    """أنشئ جلسة جديدة مع Agent"""
+    async with httpx.AsyncClient(timeout=60.0) as http:
+        r = await http.post(
+            f"{API_BASE}/agents/{AGENT_ID}/sessions",
+            headers=HEADERS,
+            json={},
+        )
+        r.raise_for_status()
+        return r.json()
+
+
+async def send_to_agent(session_id: str, message: str):
+    """أرسل رسالة داخل جلسة"""
+    async with httpx.AsyncClient(timeout=180.0) as http:
+        r = await http.post(
+            f"{API_BASE}/agents/{AGENT_ID}/sessions/{session_id}/messages",
+            headers=HEADERS,
+            json={
+                "input": [{"type": "text", "text": message}],
+            },
+        )
+        r.raise_for_status()
+        return r.json()
+
+
+def extract_text(response: dict) -> str:
+    """استخراج النص من رد الوكيل"""
+    text = ""
+    output = response.get("output") or response.get("content") or []
+    for block in output:
+        if isinstance(block, dict):
+            if block.get("type") == "text":
+                text += block.get("text", "")
+            elif "text" in block:
+                text += block["text"]
+    # محاولة إضافية إذا كانت البنية مختلفة
+    if not text and "messages" in response:
+        for m in response["messages"]:
+            for c in m.get("content", []):
+                if isinstance(c, dict) and c.get("type") == "text":
+                    text += c.get("text", "")
+    return text
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -66,44 +114,33 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        # إذا فيه session قديمة نستخدمها، وإلا ننشئ جديدة
         session_id = user_sessions.get(user_id)
-
-        if session_id:
-            # أرسل رسالة داخل session موجودة
-            response = client.beta.agents.sessions.messages.create(
-                session_id=session_id,
-                agent_id=AGENT_ID,
-                input=[{"type": "text", "text": user_message}],
-            )
-        else:
-            # أنشئ session جديدة
-            session = client.beta.agents.sessions.create(agent_id=AGENT_ID)
-            session_id = session.id
+        if not session_id:
+            session = await create_session()
+            session_id = session.get("id") or session.get("session_id")
+            if not session_id:
+                raise RuntimeError(f"لم يتم إنشاء جلسة. الرد: {session}")
             user_sessions[user_id] = session_id
-            response = client.beta.agents.sessions.messages.create(
-                session_id=session_id,
-                agent_id=AGENT_ID,
-                input=[{"type": "text", "text": user_message}],
-            )
+            logger.info(f"جلسة جديدة للمستخدم {user_id}: {session_id}")
 
-        # استخراج النص من الرد
-        reply_text = ""
-        for block in response.output:
-            if hasattr(block, "text"):
-                reply_text += block.text
-            elif isinstance(block, dict) and block.get("type") == "text":
-                reply_text += block.get("text", "")
+        response = await send_to_agent(session_id, user_message)
+        logger.info(f"رد الوكيل: {str(response)[:500]}")
 
+        reply_text = extract_text(response)
         if not reply_text.strip():
-            reply_text = "(الوكيل لم يرد بنص — ربما استدعى أداة داخلية فقط.)"
+            reply_text = "(الوكيل رد لكن بدون نص مرئي. قد يكون استدعى أداة داخلية.)"
 
-        # إرسال الرد (تيليجرام يحد 4096 حرف)
         for i in range(0, len(reply_text), 4000):
             await update.message.reply_text(reply_text[i:i + 4000])
 
+    except httpx.HTTPStatusError as e:
+        err = f"HTTP {e.response.status_code}: {e.response.text[:400]}"
+        logger.error(err)
+        await update.message.reply_text(f"خطأ من API:\n{err[:500]}")
+        # إعادة الجلسة إذا كان الخطأ بسببها
+        user_sessions.pop(user_id, None)
     except Exception as e:
-        logger.error(f"خطأ: {e}")
+        logger.error(f"خطأ: {e}", exc_info=True)
         await update.message.reply_text(f"حدث خطأ:\n{str(e)[:500]}")
 
 
